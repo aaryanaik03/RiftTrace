@@ -1,0 +1,21 @@
+
+# GRID hackathon dataset — do not commit licensed data
+*.zst
+*.jsonl
+*.parquet
+*.sqlite
+*.duckdb
+
+# Local data folders
+data/
+datasets/
+
+# Python environment and cache
+.venv/
+venv/
+__pycache__/
+*.py[cod]
+
+# Environment variables and secrets
+.env
+.streamlit/secrets.toml
