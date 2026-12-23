@@ -19,3 +19,11 @@ __pycache__/
 # Environment variables and secrets
 .env
 .streamlit/secrets.toml
+``
+# IDE settings
+.idea/
+
+# Test and tool caches
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
