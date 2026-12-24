@@ -238,6 +238,48 @@ field semantics, complete coverage, or reliable per-game result state. A
 source verification. The local adapter and its mappings still require
 independent private validation before use.
 
+## Envelope-preserving event parser
+
+`src.data.event_parser.iter_envelope_records(envelopes, ...)` is an additive,
+in-memory parser API. It yields an `EnvelopeRecord` for every supplied
+envelope, including envelopes with an explicitly empty event list. Each record contains
+`envelope_series_id`, `original_timestamp`, `timestamp_utc`,
+`sequence_number`, a zero-based `envelope_position`, and an ordered tuple of
+`EventRecord` objects. It also exposes `envelope`, the original envelope
+dictionary itself. This preserves all additional envelope-level fields and
+nested values without copying them. Each event record repeats the selected
+envelope context and adds a zero-based `event_position` and `event`, which is
+the original event dictionary object without modification. These are shared
+references, not immutable snapshots: the parser does not modify them, but
+mutations by a caller are visible through the records. The record
+representations omit IDs, timestamps, sequence values, and event contents.
+
+The caller must supply `series_id_field`, `timestamp_field`, and
+`sequence_field` as keyword arguments, using field names whose meanings have
+been independently established. `events_field` defaults to `events`. A
+missing events field raises a sanitized `ValueError`; an explicitly empty
+list produces an envelope record with no event records. A non-list or a list
+containing non-dictionary entries also raises a sanitized `ValueError`. The
+timestamp field may be absent, in which case `original_timestamp` and
+`timestamp_utc` are both `None`. This API accepts an already-produced envelope
+iterable; it does not choose files or establish source mappings. Existing
+`read_series_envelopes()` behavior is unchanged and selects only the first
+matching series-index entry.
+
+ISO timestamp strings and Python `datetime` values are converted to UTC.
+Naive timestamps are treated as UTC; invalid and unsupported present values
+are retained in `original_timestamp` and produce `timestamp_utc=None`. An
+absent timestamp is represented by `original_timestamp=None` and
+`timestamp_utc=None`. Failures while consuming the supplied envelope iterable
+are replaced with sanitized errors; a recognized JSON-reader error retains
+only its numeric line number, not its chained decoder exception or input line.
+The parser retains input order and repeated sequence numbers; it does not infer a
+session boundary from a sequence reset, even for an empty envelope. It also
+does not infer game IDs, session IDs, event scope, game completion, or rollback
+status. Reversal events remain ordinary untouched event dictionaries and are
+not interpreted as game rollbacks. The existing flattened event helpers keep
+their behavior for callers that do not need envelope context.
+
 ## Private local verification still required
 
 Before a local adapter supplies these frames, independently verify and document

@@ -7,7 +7,7 @@
 *.duckdb
 
 # Local data folders
-data/
+/data/
 datasets/
 
 # Python environment and cache
