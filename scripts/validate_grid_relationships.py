@@ -20,7 +20,6 @@ selected privately by the local operator.
 """
 
 import json
-import numbers
 import sys
 import warnings
 from decimal import Decimal, InvalidOperation
@@ -74,7 +73,7 @@ _SAFE_MESSAGES = {
     "rollback_pass": "Every candidate has one confirmed-clean status and no explicit rollback conflict.",
     "rollback_fail": "Rollback evidence is missing, unknown, conflicting, or marks a candidate as rolled back.",
     "identifier_pass": "No ambiguous normalized identifiers were found across supplied ID domains.",
-    "identifier_fail": "Different identifier forms collide after normalization or numeric equivalence.",
+    "identifier_fail": "Identifier representations are ambiguous after normalization or numeric alias checks.",
     "authority": "Matching values cannot establish field meaning, provenance, or dataset coverage.",
     "dataset_fail": "A configured local file could not be read safely.",
     "mapping_fail": "The private mapping was missing or invalid.",
@@ -95,13 +94,6 @@ def _identifier(value):
             return None
     except (TypeError, ValueError):
         return None
-    if not isinstance(value, bool) and isinstance(value, numbers.Real):
-        try:
-            number = Decimal(str(value))
-        except (InvalidOperation, ValueError):
-            number = None
-        if number is not None and number.is_finite() and number == number.to_integral_value():
-            return str(int(number))
     normalized = str(value).strip()
     return normalized or None
 
@@ -123,48 +115,55 @@ def _unique(values):
     )
 
 
-def _numeric_identifier(value):
+def _numeric_conversion_key(value):
     if isinstance(value, bool):
         return None
     try:
-        number = Decimal(str(value).strip())
-    except (InvalidOperation, ValueError):
+        if pd.isna(value):
+            return None
+    except (TypeError, ValueError):
+        return None
+    text = str(value).strip()
+    if not text:
+        return None
+    try:
+        number = Decimal(text)
+    except (InvalidOperation, TypeError, ValueError):
         return None
     if not number.is_finite():
         return None
-    return format(number.normalize(), "f")
+    normalized = format(number, "f")
+    if "." in normalized:
+        normalized = normalized.rstrip("0").rstrip(".")
+    return "0" if normalized in {"", "-0"} else normalized
 
 
-def _identifier_source_form(value):
-    if isinstance(value, str):
-        return value
-    identifier = _identifier(value)
-    if identifier is not None and not isinstance(value, bool):
-        try:
-            numeric = Decimal(str(value).strip())
-        except (InvalidOperation, ValueError):
-            numeric = None
-        if numeric is not None and numeric.is_finite() and numeric == numeric.to_integral_value():
-            return identifier
-    return type(value).__name__, repr(value)
+def _raw_signature(value):
+    try:
+        if pd.isna(value):
+            return None
+    except (TypeError, ValueError):
+        return None
+    return type(value).__module__, type(value).__qualname__, repr(value)
 
 
 def _has_identifier_collisions(values):
-    """Detect ambiguous forms, while accepting equivalent integral numeric objects."""
-    raw_forms = {}
-    numeric_forms = {}
+    """Detect ambiguous raw forms and aliases without rewriting identifier IDs."""
+    signatures_by_id = {}
+    ids_by_numeric_value = {}
     for value in values:
         identifier = _identifier(value)
-        if identifier is None:
+        signature = _raw_signature(value)
+        if identifier is None or signature is None:
             continue
-        raw_forms.setdefault(identifier, set()).add(_identifier_source_form(value))
-        numeric = _numeric_identifier(value)
-        if numeric is not None:
-            numeric_forms.setdefault(numeric, set()).add(identifier)
-    return (
-        any(len(forms) > 1 for forms in raw_forms.values())
-        or any(len(forms) > 1 for forms in numeric_forms.values())
-    )
+        signatures_by_id.setdefault(identifier, set()).add(signature)
+        numeric_key = _numeric_conversion_key(value)
+        if numeric_key is not None:
+            ids_by_numeric_value.setdefault(numeric_key, set()).add(identifier)
+
+    return any(
+        len(signatures) > 1 for signatures in signatures_by_id.values()
+    ) or any(len(identifiers) > 1 for identifiers in ids_by_numeric_value.values())
 
 
 def _column_values(frame, column):

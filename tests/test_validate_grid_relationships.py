@@ -3,10 +3,18 @@ import io
 import pandas as pd
 
 from scripts.validate_grid_relationships import (
+    _identifier,
     _has_identifier_collisions,
     _print_report,
     validate_frames,
     validate_local_dataset,
+)
+from src.analysis.match_results import _identifier as _analytics_identifier
+from src.analysis.match_results import calculate_team_match_results
+from src.data.input_preparation import (
+    _ambiguous_identifiers,
+    _identifier as _preparation_identifier,
+    prepare_match_inputs,
 )
 
 
@@ -468,11 +476,49 @@ def test_numeric_ids_keep_their_column_values_without_row_coercion():
     assert report["Rollback status"][0] == "PASS"
 
 
-def test_equivalent_numeric_representations_pass_and_distinct_aliases_fail_closed():
-    assert not _has_identifier_collisions([42, 42.0, "42"])
-    assert _has_identifier_collisions(["042", "42"])
+def test_identifier_normalization_and_ambiguity_match_downstream_contracts():
+    for value, expected in ((42, "42"), (42.0, "42.0"), ("42", "42")):
+        assert _identifier(value) == expected
+        assert _preparation_identifier(value) == expected
+        assert _analytics_identifier(value) == expected
+
+    for team_ids, game_id in (
+        ((42, 43), 7),
+        ((42.0, 43.0), 7.0),
+        (("42", "43"), "7"),
+    ):
+        teams, games, participants = _tables(
+            team_ids=team_ids,
+            games=((game_id, "s1", team_ids[0]),),
+            participants=((game_id, team_ids[0]), (game_id, team_ids[1])),
+        )
+        report = validate_frames(teams, games, participants)
+        assert report["Identifier normalization"][0] == "PASS"
+        assert report["Team identifiers"][0] == "PASS"
+        assert report["Game identifiers"][0] == "PASS"
+        assert report["Game participants"][0] == "PASS"
+        assert report["Winner-to-participant consistency"][0] == "PASS"
+
+    assert not _has_identifier_collisions([42, 42])
+    assert not _has_identifier_collisions([42.0, 42.0])
+    assert not _has_identifier_collisions(["42", "42"])
+    for values in (
+        [42, 42.0],
+        [42, "42"],
+        [42.0, "42.0"],
+        ["042", "42"],
+        [0, -0.0],
+        [10**20, float(10**20)],
+    ):
+        assert _has_identifier_collisions(values)
+        assert _ambiguous_identifiers(values)
 
     teams, games, participants = _tables(team_ids=(1, "01"))
+    report = validate_frames(teams, games, participants)
+    assert report["Identifier normalization"][0] == "FAIL"
+    assert report["Team identifiers"][0] == "FAIL"
+
+    teams, games, participants = _tables(team_ids=(42, "42"))
     report = validate_frames(teams, games, participants)
     assert report["Identifier normalization"][0] == "FAIL"
     assert report["Team identifiers"][0] == "FAIL"
@@ -518,19 +564,21 @@ def test_equivalent_numeric_representations_pass_and_distinct_aliases_fail_close
             }
         ),
     )
-    assert report["Identifier normalization"][0] == "PASS"
-    assert report["Game participants"][0] == "PASS"
-    assert report["Winner-to-participant consistency"][0] == "PASS"
-    assert report["Played-game eligibility"][0] == "PASS"
-    assert report["Session identity and associations"][0] == "PASS"
-    assert report["Rollback status"][0] == "PASS"
+    assert report["Identifier normalization"][0] == "FAIL"
+    assert report["Team identifiers"][0] == "FAIL"
+    assert report["Game identifiers"][0] == "FAIL"
+    assert report["Game participants"][0] == "FAIL"
+    assert report["Winner-to-participant consistency"][0] == "FAIL"
+    assert report["Played-game eligibility"][0] == "FAIL"
+    assert report["Session identity and associations"][0] == "FAIL"
+    assert report["Rollback status"][0] == "FAIL"
 
     duplicate_teams = pd.DataFrame(
         {"team_id": pd.Series([42, 42.0], dtype=object)}
     )
     _, duplicate_games, duplicate_participants = _tables()
     report = validate_frames(duplicate_teams, duplicate_games, duplicate_participants)
-    assert report["Identifier normalization"][0] == "PASS"
+    assert report["Identifier normalization"][0] == "FAIL"
     assert report["Team identifiers"][0] == "FAIL"
 
     teams, games, participants = _tables(team_ids=("042", "42"))
@@ -543,6 +591,101 @@ def test_equivalent_numeric_representations_pass_and_distinct_aliases_fail_close
     participants["game_id"] = pd.Series(["g1", " g1 "], dtype=object)
     report = validate_frames(teams, games, participants)
     assert report["Identifier normalization"][0] == "FAIL"
+
+
+def test_validator_and_preparation_gate_ambiguous_ids_before_analytics():
+    inputs = {
+        "teams": pd.DataFrame(
+            {"team_id": pd.Series([42, 43], dtype=object)}
+        ),
+        "games": pd.DataFrame(
+            {
+                "game_id": pd.Series([7], dtype=object),
+                "series_id": ["s1"],
+                "winner_team_id": pd.Series([42], dtype=object),
+            }
+        ),
+        "participants": pd.DataFrame(
+            {
+                "game_id": pd.Series([7, 7], dtype=object),
+                "team_id": pd.Series([42, 43], dtype=object),
+            }
+        ),
+        "played_game_index": pd.DataFrame(
+            {"game_id": pd.Series([7], dtype=object)}
+        ),
+        "events": pd.DataFrame(
+            {
+                "event_scope": pd.Series(dtype=object),
+                "game_id": pd.Series(dtype=object),
+                "series_id": pd.Series(dtype=object),
+                "session_id": pd.Series(dtype=object),
+            }
+        ),
+        "sessions": pd.DataFrame(
+            {
+                "session_id": ["feed-1"],
+                "series_id": ["s1"],
+                "session_valid": [True],
+            }
+        ),
+        "game_sessions": pd.DataFrame(
+            {"game_id": pd.Series([7], dtype=object), "session_id": ["feed-1"]}
+        ),
+        "game_rollback_status": pd.DataFrame(
+            {
+                "game_id": pd.Series([7], dtype=object),
+                "rollback_status": ["clean"],
+            }
+        ),
+    }
+
+    def prepare(inputs_to_prepare):
+        return prepare_match_inputs(
+            teams=inputs_to_prepare["teams"],
+            games=inputs_to_prepare["games"],
+            game_participants=inputs_to_prepare["participants"],
+            played_game_index=inputs_to_prepare["played_game_index"],
+            events=inputs_to_prepare["events"],
+            sessions=inputs_to_prepare["sessions"],
+            game_sessions=inputs_to_prepare["game_sessions"],
+            game_rollback_status=inputs_to_prepare["game_rollback_status"],
+            session_policy="valid_only",
+        )
+
+    def validate(inputs_to_validate):
+        return validate_frames(
+            inputs_to_validate["teams"],
+            inputs_to_validate["games"],
+            inputs_to_validate["participants"],
+            played_game_index=inputs_to_validate["played_game_index"],
+            sessions=inputs_to_validate["sessions"],
+            game_sessions=inputs_to_validate["game_sessions"],
+            game_rollback_status=inputs_to_validate["game_rollback_status"],
+        )
+
+    clean_report = validate(inputs)
+    assert clean_report["Identifier normalization"][0] == "PASS"
+    prepared = prepare(inputs)
+    clean_results = calculate_team_match_results(
+        prepared.teams, prepared.games, prepared.game_participants
+    )
+    assert clean_results["games_played"].sum() == 2
+
+    ambiguous_inputs = dict(inputs)
+    ambiguous_inputs["games"] = inputs["games"].copy(deep=True)
+    ambiguous_inputs["games"].at[0, "winner_team_id"] = "42"
+    ambiguous_report = validate(ambiguous_inputs)
+    assert ambiguous_report["Identifier normalization"][0] == "FAIL"
+
+    ambiguous_prepared = prepare(ambiguous_inputs)
+    ambiguous_results = calculate_team_match_results(
+        ambiguous_prepared.teams,
+        ambiguous_prepared.games,
+        ambiguous_prepared.game_participants,
+    )
+    assert ambiguous_results["games_played"].sum() == 0
+    assert not ambiguous_prepared.identifier_issues.empty
 
 
 def test_local_mapping_can_supply_all_optional_contract_tables_without_echoing(tmp_path):

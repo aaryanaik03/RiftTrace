@@ -198,14 +198,37 @@ noncandidate rows do not invalidate candidate evidence and are never treated as
 `clean`. A recognized `rolled_back` status for any ID in the supplied
 played-game index still fails. An explicit rollback ID also takes precedence
 over a conflicting `clean` status and fails if it appears in the index. The
-validator does not silently treat such a game as clean. Integer and integral
-float objects such as `42` and `42.0` normalize to the same ID as the exact
-text `"42"`, so those equivalent representations are not identifier
-collisions. Repeating that canonical ID within a table that requires unique IDs
-still fails that table's uniqueness check. Distinct textual forms that collapse
-after trimming, or numeric aliases such as `"042"` and `"42"`, are detected and
-fail closed. Checks process DataFrame columns directly to avoid row-wise type
+validator does not silently treat such a game as clean. All three modules
+normalize an identifier as `str(value).strip()` (with missing/empty values
+invalid); values are not rewritten. Thus integer `42` and text `"42"` both
+compare as `"42"`, while float `42.0` compares as `"42.0"`. The validator now
+follows this same normalization rather than converting integral floats to
+integer text.
+
+Preparation and the validator additionally check raw forms within each ID
+domain (team, game, series, or session) before trusting those comparisons. A
+`PASS` requires the same source type and exact raw representation wherever a
+normalized ID is reused. For example, repeated integer `42`, repeated float
+`42.0`, or repeated text `"42"` is internally consistent, but mixing integer
+`42` with text `"42"` is ambiguous because they collapse to one comparison ID;
+mixing integer `42` with float `42.0` is ambiguous because their comparison
+IDs differ even though both are numerically equal. Numeric aliases such as
+`"042"` and `"42"`, and formatting variants such as `" g1"` and `"g1"`, are
+also rejected rather than merged. These checks do not change identifiers or
+weaken the uniqueness, participant, winner, played-index, session, or rollback
+checks. Checks process DataFrame columns directly to avoid row-wise type
 coercion.
+
+`calculate_team_match_results` applies the shared stripped-string comparison
+but does not independently detect raw-type or numeric-alias ambiguity. Feed it
+the prepared frames (and review the validator/preparation diagnostics); calling
+it directly on mixed raw identifiers can match integer `42` with text `"42"`
+or fail to match integer `42` with float `42.0` without explaining the source
+ambiguity. The validator can only compare values it receives: if a CSV reader
+or caller has already coerced distinct source forms to one Python type/value,
+that lost distinction cannot be recovered. Preserve source types during local
+loading and resolve any reported ambiguity from authoritative source meaning,
+not by normalizing or merging the values.
 
 All status output is fixed, sanitized, and limited to `PASS`, `FAIL`, or
 `UNVERIFIED`. The source meaning and authority category always remains
