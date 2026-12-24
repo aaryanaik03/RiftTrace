@@ -311,3 +311,49 @@ verified GRID relationships by itself. Perform that investigation locally; do
 not print, upload, or share proprietary schemas, records, identifiers, or
 derived statistics. No GRID files were read or modified while implementing
 or testing this layer.
+
+## ID-based team history
+
+`src.analysis.team_history.get_team_match_history_by_id(prepared_inputs,
+team_id, timestamp_column="scheduled_start")` accepts a
+`PreparedMatchInputs` object and a stable team ID. It returns the prepared game
+rows in which that ID is one of exactly two distinct, known participants, with
+`selected_team_id` and `opponent_team_id` columns. The original game columns
+are retained, including any supplied broadcast/display fields and verified
+`session_id`/`session_valid` fields. Display or historical names are never used
+to select a team or infer participation.
+
+Missing requested IDs raise `ValueError`; ambiguous IDs reported by preparation
+or duplicate team catalog IDs also raise `ValueError`. Caller IDs are not
+silently stripped and stringified into a match: raw type/format collisions and
+numeric aliases between the requested ID and supplied team identities raise
+`ValueError`. IDs are not numerically coerced, so leading-zero forms are never
+matched to their non-zero-padded forms. Unknown, non-ambiguous IDs return an
+empty frame. Existing `selected_team_id` or `opponent_team_id` game columns are
+rejected rather than overwritten.
+
+Games with missing/duplicate/ambiguous game IDs or invalid participant sets are
+omitted. This is **game history**, not verified match-result analytics: a
+missing or invalid winner does not by itself exclude an otherwise eligible
+game, and the function does not calculate wins or losses. Use the separate
+match-results API for result metrics, after reviewing preparation diagnostics
+and independently validating source mappings and provenance.
+
+By default, `timestamp_column` must name an existing column containing strings
+or datetime values; other nonmissing value types raise `ValueError`. Supported
+values are parsed individually as UTC, naive timestamps are treated as UTC,
+invalid strings become `NaT`, and history is sorted newest-first with stable
+input order for ties and invalid timestamps last. The selected timestamp
+column is intentionally normalized in the returned copy; unrelated columns
+are not converted. Pass `None` to preserve input ordering and all timestamp
+values unchanged. The output follows the session policy already applied by
+preparation: `valid_only` excludes invalid/unknown sessions, while
+`include_all` retains their explicit nullable flags, including unknown flags.
+
+The existing `get_team_match_history(team_name)` and `get_team_summary(team_name)`
+remain for dashboard compatibility and still use an unverified broadcast-name
+substring lookup. They are not stable-ID history APIs and must not be presented
+as identity-verified results. Dashboard migration is intentionally separate;
+the new function is usable only with prepared inputs whose source mappings,
+team IDs, game participants, session associations, rollback evidence and
+coverage have been privately verified.
