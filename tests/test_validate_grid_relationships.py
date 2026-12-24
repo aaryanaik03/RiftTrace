@@ -3,6 +3,7 @@ import io
 import pandas as pd
 
 from scripts.validate_grid_relationships import (
+    _has_identifier_collisions,
     _print_report,
     validate_frames,
     validate_local_dataset,
@@ -26,6 +27,32 @@ def _series(rows):
         rows,
         columns=["series_id", "team_1_id", "team_2_id", "winner_team_id", "complete"],
     )
+
+
+def _session_contract():
+    teams, games, participants = _tables(
+        games=(("g1", "s1", "A"), ("g2", "s1", "B")),
+        participants=(("g1", "A"), ("g1", "B"), ("g2", "A"), ("g2", "B")),
+    )
+    return {
+        "teams": teams,
+        "games": games,
+        "participants": participants,
+        "played_game_index": pd.DataFrame({"game_id": ["g1", "g2"]}),
+        "sessions": pd.DataFrame(
+            {
+                "session_id": ["feed-early", "feed-late"],
+                "series_id": ["s1", "s1"],
+                "session_valid": [True, False],
+            }
+        ),
+        "game_sessions": pd.DataFrame(
+            {"game_id": ["g1", "g2"], "session_id": ["feed-early", "feed-late"]}
+        ),
+        "game_rollback_status": pd.DataFrame(
+            {"game_id": ["g1", "g2"], "rollback_status": ["clean", "clean"]}
+        ),
+    }
 
 
 def test_passes_explicitly_mapped_consistent_relationships_but_not_authority():
@@ -190,3 +217,390 @@ def test_rejects_paths_outside_the_dataset_root_without_echoing_them(tmp_path):
     _print_report(report, output)
     assert "..\\private.csv" not in output.getvalue()
     assert all(status in {"PASS", "FAIL", "UNVERIFIED"} for status, _ in report.values())
+
+
+def test_missing_optional_contract_evidence_is_unverified():
+    teams, games, participants = _tables()
+    report = validate_frames(teams, games, participants)
+
+    assert report["Played-game eligibility"][0] == "UNVERIFIED"
+    assert report["Session identity and associations"][0] == "UNVERIFIED"
+    assert report["Session validity flags"][0] == "UNVERIFIED"
+    assert report["Rollback status"][0] == "UNVERIFIED"
+    assert report["Source meaning and authority"][0] == "UNVERIFIED"
+
+
+def test_valid_played_game_session_and_rollback_contracts_pass():
+    report = validate_frames(**_session_contract())
+
+    assert report["Played-game eligibility"][0] == "PASS"
+    assert report["Session identity and associations"][0] == "PASS"
+    assert report["Session validity flags"][0] == "PASS"
+    assert report["Rollback status"][0] == "PASS"
+    assert report["Source meaning and authority"][0] == "UNVERIFIED"
+
+
+def test_played_game_index_rejects_missing_duplicate_and_unindexed_ids():
+    inputs = _session_contract()
+    inputs["played_game_index"] = pd.DataFrame({"game_id": ["g1"]})
+    assert validate_frames(**inputs)["Played-game eligibility"][0] == "FAIL"
+
+    inputs = _session_contract()
+    inputs["played_game_index"] = pd.DataFrame({"game_id": ["g1", "g1", "g2"]})
+    assert validate_frames(**inputs)["Played-game eligibility"][0] == "FAIL"
+
+    inputs = _session_contract()
+    inputs["games"].loc[1, "game_id"] = "not-indexed"
+    assert validate_frames(**inputs)["Played-game eligibility"][0] == "FAIL"
+
+    inputs = _session_contract()
+    inputs["games"].loc[1, "game_id"] = None
+    assert validate_frames(**inputs)["Played-game eligibility"][0] == "FAIL"
+
+
+def test_session_links_reject_missing_duplicate_unknown_and_conflicting_rows():
+    inputs = _session_contract()
+    inputs["game_sessions"] = inputs["game_sessions"].iloc[[0]].copy()
+    assert validate_frames(**inputs)["Session identity and associations"][0] == "FAIL"
+
+    inputs = _session_contract()
+    inputs["game_sessions"] = pd.concat(
+        [inputs["game_sessions"], inputs["game_sessions"].iloc[[0]]], ignore_index=True
+    )
+    assert validate_frames(**inputs)["Session identity and associations"][0] == "FAIL"
+
+    inputs = _session_contract()
+    inputs["game_sessions"].loc[1, "session_id"] = "missing-session"
+    assert validate_frames(**inputs)["Session identity and associations"][0] == "FAIL"
+
+    inputs = _session_contract()
+    inputs["game_sessions"].loc[0, "session_id"] = None
+    assert validate_frames(**inputs)["Session identity and associations"][0] == "FAIL"
+
+    inputs = _session_contract()
+    inputs["sessions"].loc[1, "series_id"] = "other-series"
+    assert validate_frames(**inputs)["Session identity and associations"][0] == "FAIL"
+
+
+def test_conflicting_session_flags_do_not_overwrite_between_sessions():
+    inputs = _session_contract()
+    report = validate_frames(**inputs)
+    assert report["Session validity flags"][0] == "PASS"
+    assert report["Session identity and associations"][0] == "PASS"
+
+    inputs["sessions"] = pd.concat(
+        [inputs["sessions"], inputs["sessions"].iloc[[0]].assign(session_valid=False)],
+        ignore_index=True,
+    )
+    report = validate_frames(**inputs)
+    assert report["Session validity flags"][0] == "FAIL"
+    assert report["Session identity and associations"][0] == "FAIL"
+
+
+def test_session_validity_accepts_unknown_and_rejects_unrecognized_values():
+    inputs = _session_contract()
+    inputs["sessions"]["session_valid"] = inputs["sessions"]["session_valid"].astype(object)
+    inputs["sessions"].loc[0, "session_valid"] = "unknown"
+    assert validate_frames(**inputs)["Session validity flags"][0] == "PASS"
+
+    inputs["sessions"].loc[0, "session_valid"] = "maybe"
+    assert validate_frames(**inputs)["Session validity flags"][0] == "FAIL"
+
+
+def test_rollback_statuses_require_clean_candidates_and_explicit_ids_win():
+    inputs = _session_contract()
+    assert validate_frames(**inputs)["Rollback status"][0] == "PASS"
+
+    inputs = _session_contract()
+    inputs["game_rollback_status"].loc[1, "rollback_status"] = "unknown"
+    assert validate_frames(**inputs)["Rollback status"][0] == "FAIL"
+
+    inputs = _session_contract()
+    inputs["game_rollback_status"].loc[1, "rollback_status"] = "not-a-status"
+    assert validate_frames(**inputs)["Rollback status"][0] == "FAIL"
+
+    inputs = _session_contract()
+    inputs["game_rollback_status"] = inputs["game_rollback_status"].iloc[[0]].copy()
+    assert validate_frames(**inputs)["Rollback status"][0] == "FAIL"
+
+    inputs = _session_contract()
+    inputs["game_rollback_status"] = pd.concat(
+        [inputs["game_rollback_status"], inputs["game_rollback_status"].iloc[[0]]],
+        ignore_index=True,
+    )
+    assert validate_frames(**inputs)["Rollback status"][0] == "FAIL"
+
+    inputs = _session_contract()
+    inputs["game_rollback_status"].loc[0, "rollback_status"] = "rolled_back"
+    assert validate_frames(**inputs)["Rollback status"][0] == "FAIL"
+
+    inputs = _session_contract()
+    inputs["rolled_back_game_ids"] = ["g1"]
+    report = validate_frames(**inputs)
+    assert report["Rollback status"][0] == "FAIL"
+    assert report["Rollback status"][1] == (
+        "Rollback evidence is missing, unknown, conflicting, or marks a candidate as rolled back."
+    )
+
+    inputs = _session_contract()
+    inputs["rolled_back_game_ids"] = ["g1"]
+    inputs["game_rollback_status"].loc[0, "rollback_status"] = "rolled_back"
+    assert validate_frames(**inputs)["Rollback status"][0] == "FAIL"
+
+
+def test_rollback_index_conflicts_are_reported_even_for_noncandidate_ids():
+    inputs = _session_contract()
+    inputs["rolled_back_game_ids"] = ["g-index-conflict"]
+    inputs["played_game_index"] = pd.DataFrame(
+        {"game_id": ["g1", "g2", "g-index-conflict"]}
+    )
+    assert validate_frames(**inputs)["Rollback status"][0] == "FAIL"
+
+
+def test_unrelated_session_and_association_rows_do_not_fail_candidate_validation():
+    inputs = _session_contract()
+    inputs["sessions"] = pd.concat(
+        [
+            inputs["sessions"],
+            pd.DataFrame(
+                {
+                    "session_id": ["unrelated-feed"],
+                    "series_id": ["unrelated-series"],
+                    "session_valid": ["unknown"],
+                }
+            ),
+            pd.DataFrame(
+                {
+                    "session_id": ["unreferenced-feed"],
+                    "series_id": ["unreferenced-series"],
+                    "session_valid": [True],
+                }
+            ),
+        ],
+        ignore_index=True,
+    )
+    inputs["game_sessions"] = pd.concat(
+        [
+            inputs["game_sessions"],
+            pd.DataFrame(
+                {"game_id": ["unrelated-game"], "session_id": ["unrelated-feed"]}
+            ),
+        ],
+        ignore_index=True,
+    )
+
+    report = validate_frames(**inputs)
+
+    assert report["Session identity and associations"][0] == "PASS"
+    assert report["Session validity flags"][0] == "PASS"
+
+    inputs["game_sessions"].loc[0, "session_id"] = "unrelated-feed"
+    assert validate_frames(**inputs)["Session identity and associations"][0] == "FAIL"
+
+
+def test_unrelated_rollback_rows_are_ignored_but_indexed_rollbacks_fail():
+    inputs = _session_contract()
+    inputs["game_rollback_status"] = pd.concat(
+        [
+            inputs["game_rollback_status"],
+            pd.DataFrame(
+                {
+                    "game_id": ["unrelated-unknown", "unrelated-rollback"],
+                    "rollback_status": ["unknown", "rolled_back"],
+                }
+            ),
+        ],
+        ignore_index=True,
+    )
+    inputs["rolled_back_game_ids"] = ["unrelated-explicit-rollback"]
+
+    assert validate_frames(**inputs)["Rollback status"][0] == "PASS"
+
+    inputs["played_game_index"] = pd.DataFrame(
+        {"game_id": ["g1", "g2", "unrelated-rollback"]}
+    )
+    assert validate_frames(**inputs)["Rollback status"][0] == "FAIL"
+
+
+def test_unrelated_missing_or_unrecognized_rollback_statuses_do_not_fail_candidates():
+    inputs = _session_contract()
+    inputs["game_rollback_status"] = pd.concat(
+        [
+            inputs["game_rollback_status"],
+            pd.DataFrame(
+                {
+                    "game_id": ["unrelated-unknown", "unrelated-invalid", "unrelated-missing"],
+                    "rollback_status": ["unknown", "not-a-status", None],
+                }
+            ),
+        ],
+        ignore_index=True,
+    )
+
+    assert validate_frames(**inputs)["Rollback status"][0] == "PASS"
+
+
+def test_numeric_ids_keep_their_column_values_without_row_coercion():
+    teams = pd.DataFrame({"team_id": [2, 3]})
+    games = pd.DataFrame(
+        {"game_id": [1], "series_id": [10.5], "winner_team_id": [2]}
+    )
+    participants = pd.DataFrame({"game_id": [1, 1], "team_id": [2, 3]})
+    report = validate_frames(
+        teams,
+        games,
+        participants,
+        played_game_index=pd.DataFrame({"game_id": [1]}),
+        sessions=pd.DataFrame(
+            {"session_id": ["feed-1"], "series_id": [10.5], "session_valid": [True]}
+        ),
+        game_sessions=pd.DataFrame({"game_id": [1], "session_id": ["feed-1"]}),
+        game_rollback_status=pd.DataFrame(
+            {"game_id": [1], "rollback_status": ["clean"]}
+        ),
+    )
+
+    assert report["Game participants"][0] == "PASS"
+    assert report["Winner-to-participant consistency"][0] == "PASS"
+    assert report["Game-to-series consistency"][0] == "PASS"
+    assert report["Played-game eligibility"][0] == "PASS"
+    assert report["Session identity and associations"][0] == "PASS"
+    assert report["Rollback status"][0] == "PASS"
+
+
+def test_equivalent_numeric_representations_pass_and_distinct_aliases_fail_closed():
+    assert not _has_identifier_collisions([42, 42.0, "42"])
+    assert _has_identifier_collisions(["042", "42"])
+
+    teams, games, participants = _tables(team_ids=(1, "01"))
+    report = validate_frames(teams, games, participants)
+    assert report["Identifier normalization"][0] == "FAIL"
+    assert report["Team identifiers"][0] == "FAIL"
+
+    teams = pd.DataFrame({"team_id": pd.Series([42, 43.0], dtype=object)})
+    games = pd.DataFrame(
+        {
+            "game_id": pd.Series([42], dtype=object),
+            "series_id": pd.Series([7], dtype=object),
+            "winner_team_id": pd.Series(["42"], dtype=object),
+        }
+    )
+    participants = pd.DataFrame(
+        {
+            "game_id": pd.Series([42.0, "42"], dtype=object),
+            "team_id": pd.Series([42.0, "43"], dtype=object),
+        }
+    )
+    report = validate_frames(
+        teams,
+        games,
+        participants,
+        played_game_index=pd.DataFrame(
+            {"game_id": pd.Series(["42"], dtype=object)}
+        ),
+        sessions=pd.DataFrame(
+            {
+                "session_id": ["feed-42"],
+                "series_id": pd.Series([7.0], dtype=object),
+                "session_valid": [True],
+            }
+        ),
+        game_sessions=pd.DataFrame(
+            {
+                "game_id": pd.Series(["42"], dtype=object),
+                "session_id": ["feed-42"],
+            }
+        ),
+        game_rollback_status=pd.DataFrame(
+            {
+                "game_id": pd.Series([42.0], dtype=object),
+                "rollback_status": ["clean"],
+            }
+        ),
+    )
+    assert report["Identifier normalization"][0] == "PASS"
+    assert report["Game participants"][0] == "PASS"
+    assert report["Winner-to-participant consistency"][0] == "PASS"
+    assert report["Played-game eligibility"][0] == "PASS"
+    assert report["Session identity and associations"][0] == "PASS"
+    assert report["Rollback status"][0] == "PASS"
+
+    duplicate_teams = pd.DataFrame(
+        {"team_id": pd.Series([42, 42.0], dtype=object)}
+    )
+    _, duplicate_games, duplicate_participants = _tables()
+    report = validate_frames(duplicate_teams, duplicate_games, duplicate_participants)
+    assert report["Identifier normalization"][0] == "PASS"
+    assert report["Team identifiers"][0] == "FAIL"
+
+    teams, games, participants = _tables(team_ids=("042", "42"))
+    report = validate_frames(teams, games, participants)
+    assert report["Identifier normalization"][0] == "FAIL"
+    assert report["Team identifiers"][0] == "FAIL"
+
+    teams, games, participants = _tables()
+    games["game_id"] = pd.Series(["g1"], dtype=object)
+    participants["game_id"] = pd.Series(["g1", " g1 "], dtype=object)
+    report = validate_frames(teams, games, participants)
+    assert report["Identifier normalization"][0] == "FAIL"
+
+
+def test_local_mapping_can_supply_all_optional_contract_tables_without_echoing(tmp_path):
+    pd.DataFrame({"team_key": ["A", "B"]}).to_csv(tmp_path / "teams.csv", index=False)
+    pd.DataFrame(
+        {"game_key": ["g1"], "series_key": ["s1"], "winner_key": ["A"]}
+    ).to_csv(tmp_path / "games.csv", index=False)
+    pd.DataFrame(
+        {"game_key": ["g1", "g1"], "participant_key": ["A", "B"]}
+    ).to_csv(tmp_path / "participants.csv", index=False)
+    pd.DataFrame({"official_game": ["g1"]}).to_csv(tmp_path / "index.csv", index=False)
+    pd.DataFrame(
+        {"feed_key": ["feed1"], "series_key": ["s1"], "is_valid": ["true"]}
+    ).to_csv(tmp_path / "sessions.csv", index=False)
+    pd.DataFrame({"game_key": ["g1"], "feed_key": ["feed1"]}).to_csv(
+        tmp_path / "associations.csv", index=False
+    )
+    pd.DataFrame({"game_key": ["g1"], "rollback_state": ["clean"]}).to_csv(
+        tmp_path / "rollback.csv", index=False
+    )
+    pd.DataFrame({"rolled_game": []}).to_csv(tmp_path / "rolled_back.csv", index=False)
+    mapping = {
+        "teams": {"file": "teams.csv", "team_id": "team_key"},
+        "games": {
+            "file": "games.csv",
+            "game_id": "game_key",
+            "series_id": "series_key",
+            "winner_team_id": "winner_key",
+        },
+        "participants": {
+            "file": "participants.csv",
+            "game_id": "game_key",
+            "team_id": "participant_key",
+        },
+        "played_game_index": {"file": "index.csv", "game_id": "official_game"},
+        "sessions": {
+            "file": "sessions.csv",
+            "session_id": "feed_key",
+            "series_id": "series_key",
+            "session_valid": "is_valid",
+        },
+        "game_sessions": {
+            "file": "associations.csv",
+            "game_id": "game_key",
+            "session_id": "feed_key",
+        },
+        "game_rollback_status": {
+            "file": "rollback.csv",
+            "game_id": "game_key",
+            "rollback_status": "rollback_state",
+        },
+        "rolled_back_game_ids": {"file": "rolled_back.csv", "game_id": "rolled_game"},
+    }
+
+    report = validate_local_dataset(tmp_path, mapping)
+
+    assert report["Played-game eligibility"][0] == "PASS"
+    assert report["Session identity and associations"][0] == "PASS"
+    assert report["Session validity flags"][0] == "PASS"
+    assert report["Rollback status"][0] == "PASS"
+    assert report["Source meaning and authority"][0] == "UNVERIFIED"

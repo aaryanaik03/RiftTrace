@@ -163,6 +163,58 @@ results = calculate_team_match_results(
 This example shows the API shape only; it is not a GRID mapping or a claim that
 any real source relationship has been verified.
 
+## Structural relationship validator
+
+`scripts/validate_grid_relationships.py` can check the same normalized
+relationships in memory or load them from a private, explicitly supplied CSV
+mapping. Its existing team, game, participant, and optional series-result
+inputs remain supported. Optional inputs are `played_game_index` with
+`game_id`; `sessions` with `session_id`, `series_id`, and `session_valid`;
+`game_sessions` with `game_id` and `session_id`; `game_rollback_status` with
+`game_id` and `rollback_status`; and `rolled_back_game_ids`, an iterable of
+explicitly confirmed IDs. Local mappings use those names as role keys and map
+each role to a private file and its normalized field names. The validator
+never guesses a source-column mapping or prints mapped values or schema.
+
+When supplied, the played-game index must contain each candidate game ID
+exactly once; duplicate or missing IDs and candidates absent from the index
+fail the check. Session records must have unique IDs, nonmissing series IDs,
+and recognized validity flags. Each candidate game must have one explicit
+game/session row, the session must exist, and its series must match the game's
+series. Additional well-formed session or game/session rows are allowed,
+including sessions not referenced by any candidate game; their relationships
+to candidate games are not inferred or verified. Duplicate or malformed rows
+and candidate-link conflicts still fail. Validity is checked per unique
+session, so two feed sessions in one series may independently carry different
+`true`, `false`, or `unknown` states; duplicate session identities are rejected
+rather than overwritten. Missing optional evidence is `UNVERIFIED`, while
+malformed or conflicting supplied evidence is `FAIL`.
+
+Rollback status values are normalized as `clean`, `rolled_back`, or `unknown`.
+For a `PASS`, every candidate must have exactly one `clean` status; `unknown`,
+`rolled_back`, missing, or unrecognized candidate statuses fail. Status-table
+IDs must still be present and unique, but missing or unrecognized statuses on
+noncandidate rows do not invalidate candidate evidence and are never treated as
+`clean`. A recognized `rolled_back` status for any ID in the supplied
+played-game index still fails. An explicit rollback ID also takes precedence
+over a conflicting `clean` status and fails if it appears in the index. The
+validator does not silently treat such a game as clean. Integer and integral
+float objects such as `42` and `42.0` normalize to the same ID as the exact
+text `"42"`, so those equivalent representations are not identifier
+collisions. Repeating that canonical ID within a table that requires unique IDs
+still fails that table's uniqueness check. Distinct textual forms that collapse
+after trimming, or numeric aliases such as `"042"` and `"42"`, are detected and
+fail closed. Checks process DataFrame columns directly to avoid row-wise type
+coercion.
+
+All status output is fixed, sanitized, and limited to `PASS`, `FAIL`, or
+`UNVERIFIED`. The source meaning and authority category always remains
+`UNVERIFIED`; structural matches do not establish provenance, authoritative
+field semantics, complete coverage, or reliable per-game result state. A
+`PASS` only describes the explicitly supplied normalized inputs, not GRID
+source verification. The local adapter and its mappings still require
+independent private validation before use.
+
 ## Private local verification still required
 
 Before a local adapter supplies these frames, independently verify and document
