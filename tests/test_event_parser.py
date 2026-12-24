@@ -2,6 +2,7 @@ import json
 import traceback
 from datetime import datetime, timezone
 
+import pandas as pd
 import pytest
 
 from src.data import event_parser
@@ -275,3 +276,87 @@ def test_existing_public_event_helpers_keep_their_legacy_behavior(monkeypatch):
         "total_events": 3,
         "event_types": 2,
     }
+
+
+def _mock_series_index(monkeypatch, tmp_path, series_ids, files):
+    for relative_path in set(files):
+        (tmp_path / relative_path).touch()
+
+    index = pd.DataFrame({"series_id": series_ids, "file": files})
+    monkeypatch.setattr(event_parser, "load_series_index", lambda: index)
+    monkeypatch.setattr(event_parser, "GRID_ROOT", tmp_path)
+
+
+@pytest.mark.parametrize(
+    ("indexed_id", "caller_id"),
+    [(42, 42), (42, "42"), ("42", 42), ("42", "42")],
+)
+def test_get_series_file_matches_integer_and_string_ids(
+    monkeypatch, tmp_path, indexed_id, caller_id
+):
+    _mock_series_index(monkeypatch, tmp_path, [indexed_id], ["feed.zst"])
+
+    assert event_parser.get_series_file(caller_id) == tmp_path / "feed.zst"
+
+
+def test_get_series_file_keeps_leading_zero_ids_distinct(monkeypatch, tmp_path):
+    _mock_series_index(
+        monkeypatch,
+        tmp_path,
+        ["42", "042"],
+        ["feed-42.zst", "feed-042.zst"],
+    )
+
+    assert event_parser.get_series_file("42") == tmp_path / "feed-42.zst"
+    assert event_parser.get_series_file("042") == tmp_path / "feed-042.zst"
+
+
+def test_get_series_file_rejects_distinct_index_representations_with_same_text(
+    monkeypatch, tmp_path
+):
+    _mock_series_index(
+        monkeypatch,
+        tmp_path,
+        [42, "42"],
+        ["integer-feed.zst", "string-feed.zst"],
+    )
+
+    with pytest.raises(ValueError, match="ambiguous ID representations"):
+        event_parser.get_series_file(42)
+
+
+def test_get_series_file_preserves_first_match_for_identical_index_ids(
+    monkeypatch, tmp_path
+):
+    _mock_series_index(
+        monkeypatch,
+        tmp_path,
+        [42, 42],
+        ["first-feed.zst", "second-feed.zst"],
+    )
+
+    assert event_parser.get_series_file("42") == tmp_path / "first-feed.zst"
+
+
+@pytest.mark.parametrize("caller_id", [None, pd.NA, float("nan"), "", "   "])
+def test_get_series_file_rejects_missing_caller_ids(monkeypatch, caller_id):
+    monkeypatch.setattr(
+        event_parser,
+        "load_series_index",
+        lambda: pytest.fail("Missing caller IDs must be rejected before index loading."),
+    )
+
+    with pytest.raises(ValueError, match="must not be missing"):
+        event_parser.get_series_file(caller_id)
+
+
+@pytest.mark.parametrize("caller_id", [42.0, 42.5])
+def test_get_series_file_explicitly_rejects_float_caller_ids(monkeypatch, caller_id):
+    monkeypatch.setattr(
+        event_parser,
+        "load_series_index",
+        lambda: pytest.fail("Float caller IDs must be rejected before index loading."),
+    )
+
+    with pytest.raises(TypeError, match="floating-point"):
+        event_parser.get_series_file(caller_id)

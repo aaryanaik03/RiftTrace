@@ -4,7 +4,9 @@ import re
 from collections import Counter
 from dataclasses import dataclass
 from datetime import datetime, timezone
+from numbers import Integral
 from pathlib import Path
+import pandas as pd
 from compression import zstd
 
 from src.data.grid_loader import GRID_ROOT, load_series_index
@@ -193,21 +195,50 @@ def iter_envelope_records(
 
 
 def get_series_file(series_id):
-    """Find the compressed event file for a series."""
+    """Find a series file using exact string representations of supported IDs."""
 
+    if _is_missing_identifier(series_id):
+        raise ValueError("Series ID must not be missing.")
+    if isinstance(series_id, bool) or not isinstance(series_id, (str, Integral)):
+        raise TypeError(
+            "Series ID must be a string or integer; floating-point and other types are unsupported."
+        )
+
+    series_id_text = str(series_id)
     series = load_series_index()
-    match = series[series["series_id"] == series_id]
+    matching_positions = []
+    matching_representations = set()
 
-    if match.empty:
-        raise ValueError(f"Series ID {series_id} not found.")
+    for position, indexed_id in enumerate(series["series_id"]):
+        if _is_missing_identifier(indexed_id):
+            continue
+        if str(indexed_id) == series_id_text:
+            matching_positions.append(position)
+            matching_representations.add((type(indexed_id), repr(indexed_id)))
 
-    relative_path = match.iloc[0]["file"]
+    if len(matching_representations) > 1:
+        raise ValueError("Series index contains ambiguous ID representations.")
+    if not matching_positions:
+        raise ValueError("Series ID was not found.")
+
+    relative_path = series.iloc[matching_positions[0]]["file"]
     file_path = GRID_ROOT / relative_path
 
     if not file_path.exists():
         raise FileNotFoundError(file_path)
 
     return file_path
+
+
+def _is_missing_identifier(value):
+    if value is None:
+        return True
+    if isinstance(value, str):
+        return not value.strip()
+    try:
+        return bool(pd.isna(value))
+    except (TypeError, ValueError):
+        return False
 
 
 def read_series_envelopes(series_id):
