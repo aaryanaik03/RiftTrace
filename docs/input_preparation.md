@@ -9,7 +9,7 @@ source mappings.
 
 ## Input contract
 
-All inputs are Pandas DataFrames:
+Tabular inputs are Pandas DataFrames; `rolled_back_game_ids` is an iterable:
 
 | Argument | Required normalized columns | Purpose |
 |---|---|---|
@@ -17,45 +17,62 @@ All inputs are Pandas DataFrames:
 | `games` | `game_id`, `series_id`, `winner_team_id` | Candidate game results. |
 | `game_participants` | `game_id`, `team_id` | Long-form game participation rows. |
 | `played_game_index` | `game_id` | The sole authority for game eligibility. |
-| `events` | `event_scope`, `game_id`, `series_id` | Explicitly associated game- or series-scoped events. |
-| `series_metadata` | `series_id`, `session_valid` | Optional session-validity flags. |
+| `sessions` | `session_id`, `series_id`, `session_valid` | One explicit feed-session identity, its series association, and that session's validity flag. |
+| `game_sessions` | `game_id`, `session_id` | Explicit game-to-session associations; each game must have exactly one trusted link. |
+| `events` | `event_scope`, `game_id`, `series_id`; `session_id` for trusted events | Game- or series-scoped event rows. A missing `session_id` is quarantined. |
+| `game_rollback_status` | `game_id`, `rollback_status` | Optional status rows with `clean`, `rolled_back`, or `unknown`; an absent or ambiguous status is unknown. |
+| `rolled_back_game_ids` | iterable of game IDs | Compatibility shortcut for explicitly confirmed rollback IDs. |
+| `series_metadata` | `series_id`, `session_valid` | Deprecated compatibility argument; series-only rows do not establish session identity or validity. Prefer `sessions`. |
 
-`event_scope` must be `game` or `series` (case-insensitive). Game events use
-`game_id`; series events use `series_id`. A game event is associated only
-through a unique game present in both the official index and candidate game
-input. A supplied series ID must match that game's non-missing series ID; an
-event-supplied series ID cannot fill a missing or unverified game-to-series
-link. For series-scoped events, a supplied game ID must also identify a unique
-indexed candidate game whose series matches the event's series. Unknown,
-missing, ambiguous, or conflicting associations are quarantined. A series
-event with no game ID may remain a series event when its series ID is known.
-Series events are returned separately and are never folded into game events.
+`event_scope` must be `game` or `series` (case-insensitive). Each session ID
+must be unique in `sessions`, and the session's series must match the candidate
+game's series. Each eligible game must have one explicit row in
+`game_sessions`; duplicate, missing, unknown, ambiguous, or conflicting links
+are excluded and reported rather than inferred from a shared series ID. A
+game-scoped event must identify an indexed candidate game and carry the exact
+verified session ID for that game. A series-scoped event must carry a known
+session ID whose series matches the event's series; if it also supplies a game
+ID, that game must map to the same session. Bad event links are quarantined.
+Series events without a game ID remain separate from game events, and no
+events are deduplicated by sequence number, so sequence restarts across
+sessions do not collide.
 
 Call with the explicit keyword-only `session_policy`:
 
-- `include_all` keeps otherwise eligible games and events while attaching a
-  nullable boolean `session_valid` value (`True`, `False`, or unknown) wherever
-  a series can be identified through a verified association. Game flags are
-  looked up only after the game is uniquely identified in both the candidate
-  input and played-game index; duplicate, unindexed, or otherwise unverified
-  games receive unknown validity even if their supplied series has a `True`
-  metadata flag. Missing or duplicate series metadata also remains unknown.
-- `valid_only` keeps only data linked to exactly one `session_valid=true`
-  metadata row. False, missing, unknown, or duplicate flags are placed in the
-  corresponding excluded output, so this deliberate restriction is visible.
-  Exclusion reasons are stored in separate reason columns and do not replace
-  the computed nullable validity flag. A quarantined event has an unknown flag
-  when its association is not verified.
+- `include_all` keeps otherwise eligible games and events while attaching the
+  nullable flag from their exact, uniquely verified session. A flag is never
+  selected by series alone. Duplicate, missing, unindexed, or otherwise
+  unverified associations remain unknown and are excluded or quarantined.
+- `valid_only` keeps only data linked to exactly one session row with
+  `session_valid=true`. False, missing, unknown, or duplicate flags are placed
+  in the corresponding excluded output. Exclusion reasons are separate from
+  the nullable validity flag; an unverified event association has unknown
+  validity.
 
-The result is a `PreparedMatchInputs` object. Pass `result.teams`,
-`result.games`, and `result.game_participants` directly to the existing
-analytics function. It also exposes `game_events`, `series_events`,
+Both policies additionally require confirmed-clean rollback status for
+game-scoped game results and events. `rolled_back` excludes the game and its
+events even if its ID appears in `played_game_index`; `unknown` is not treated
+as clean. The output's `rollback_status` distinguishes `rolled_back`, `clean`,
+and `unknown` (series-only events with no game association use
+`not_applicable`). If `game_rollback_status` is omitted, every game is unknown
+unless its ID is explicitly listed in `rolled_back_game_ids`; therefore no
+game can contribute a result until confirmed-clean statuses are supplied.
+
+The result is a `PreparedMatchInputs` object. It preserves supplied session
+rows in `result.sessions` (with requested timestamps normalized), including
+duplicates for audit; duplicated or unresolved rows are not used to establish
+trusted links. The resolved `session_id` and computed `session_valid` are also
+attached to game and event partitions. Pass `result.teams`, `result.games`, and
+`result.game_participants` directly to the existing analytics function. It
+also exposes `game_events`, `series_events`,
 `quarantined_events`, `excluded_events`, `excluded_games`,
 `excluded_participants`, `games_without_participants`, `coverage_gaps`,
-`identifier_issues`, and the selected `session_policy`.
+`identifier_issues`, `unresolved_associations`, and the selected
+`session_policy`.
 Excluded and quarantined rows retain a separate reason column; all event
 partitions and both retained/excluded game partitions expose a nullable
-`session_valid` flag. `coverage_gaps` reports official index IDs with missing
+`session_valid` flag, a `rollback_status`, and a verified `session_id` when
+available. `coverage_gaps` reports official index IDs with missing
 or ambiguous candidate matches. `excluded_participants` reports participant
 rows that were not passed to analytics and why. `identifier_issues` reports
 normalized IDs whose raw forms or numeric representations collide, by ID
@@ -68,6 +85,12 @@ games stay visible in `result.games`, but the analytics function excludes them
 because they have no valid two-team participant set.
 The result contains no `series_results`; series winners and completion are
 never inferred from game outcomes.
+
+An empty session row is metadata only; it cannot overwrite or replace game
+rows from another session in the same series. The layer does not merge or
+deduplicate sessions based on sequence numbers. `unresolved_associations`
+contains invalid game/session mapping rows, missing mapping diagnostics, and
+quarantined event links.
 
 Only unique, non-missing IDs in `played_game_index` are eligible. Candidate
 games absent from that index and duplicate/ambiguous IDs are excluded. Index
@@ -96,20 +119,22 @@ reconstructed from mixed-type row dictionaries, preserving original identifier
 values and avoiding integer-to-float coercion during processing. Accepted and
 excluded participant rows retain their original input order, including when
 participant groups are interleaved.
-Event rows referencing IDs in `rolled_back_game_ids` are excluded from event
-processing, with rollback exclusion taking precedence over quarantine reasons;
-a rollback ID does not override official played-game eligibility for game
-results. The preparation layer leaves winner and participant-pair validation
-to `calculate_team_match_results`, which excludes invalid results rather than
-inferring missing participants or winners.
+Only a confirmed-clean game's result enters `result.games`; an indexed game
+with confirmed rollback is explicitly excluded, and an absent or ambiguous
+rollback status is `unknown` and cannot enter game analytics. The
+`rolled_back_game_ids` shortcut confirms rollback and takes precedence over a
+conflicting clean status row. Rollback exclusion takes precedence over event
+quarantine reasons. The preparation layer does not verify winner provenance or
+infer missing winners, game completion, or series outcomes; `calculate_team_match_results`
+continues to reject missing/invalid winners and participants conservatively.
 
 Pass the names of timestamp columns through `timestamp_columns`. Each named
-column found in the `teams`, `games`, `game_participants`, or `events` frame is
-parsed with `utc=True`; timestamps with an explicit offset are normalized to
-UTC, and missing or invalid values become `NaT`. Retained and excluded
-participant frames preserve those UTC-aware dtypes, including when a partition
-is empty. A requested name absent from those output frames raises `ValueError`.
-Timestamp fields are not discovered automatically.
+column found in the `teams`, `games`, `game_participants`, `events`, or
+`sessions` frame is parsed with `utc=True`; timestamps with an explicit offset
+are normalized to UTC, and missing or invalid values become `NaT`. Retained
+and excluded participant frames preserve those UTC-aware dtypes, including
+when a partition is empty. A requested name absent from all input frames
+raises `ValueError`. Timestamp fields are not discovered automatically.
 
 ## Synthetic example
 
@@ -123,7 +148,9 @@ prepared = prepare_match_inputs(
     game_participants=participants,
     played_game_index=played_games,
     events=events,
-    series_metadata=series,
+    sessions=sessions,
+    game_sessions=game_sessions,
+    game_rollback_status=rollback_statuses,
     rolled_back_game_ids=["g-rollback"],
     session_policy="include_all",
     timestamp_columns=("started_at", "occurred_at"),
@@ -149,11 +176,12 @@ privately:
 3. How each event is authoritatively classified as game-level or series-level,
    how its association is established, and how rolled-back game IDs are
    identified and scoped.
-4. The source and interpretation of `session_valid`, including missing and
-   duplicate flags, and which explicit session policy is appropriate for the
-   intended analysis.
-5. Which fields are timestamps, their formats and timezone semantics, and
-   whether source coverage or exceptional cases require additional handling.
+4. The independent session identity and game/session link, the source and
+   interpretation of `session_valid` for each session, and the proper policy
+   for missing or duplicate flags.
+5. How confirmed rollback, confirmed clean, and unknown statuses are
+   established, and which fields are timestamps, their formats, and timezone
+   semantics.
 
 Matching identifier values alone does not establish these relationships,
 source authority, or complete coverage. The reported coverage gaps are limited

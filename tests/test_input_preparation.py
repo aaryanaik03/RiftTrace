@@ -61,8 +61,68 @@ def _prepare(
         _inputs(),
     ))
     values.update(overrides)
+    explicit_sessions = values.pop("sessions", None)
+    legacy_metadata = values.pop("series_metadata", None)
+    if explicit_sessions is None:
+        if legacy_metadata is not None and "session_id" in legacy_metadata.columns:
+            explicit_sessions = legacy_metadata.copy(deep=True)
+        elif legacy_metadata is not None:
+            explicit_sessions = legacy_metadata.copy(deep=True)
+            explicit_sessions["session_id"] = explicit_sessions["series_id"].map(
+                lambda value: f"session-{value}"
+            )
+            explicit_sessions = explicit_sessions[
+                ["session_id", "series_id", "session_valid"]
+            ]
+    game_sessions = values.pop("game_sessions", None)
+    if game_sessions is None:
+        game_sessions = values["games"][ ["game_id", "series_id"] ].copy(deep=True)
+        game_sessions["session_id"] = game_sessions["series_id"].map(
+            lambda value: f"session-{value}" if pd.notna(value) else pd.NA
+        )
+        game_sessions = game_sessions[["game_id", "session_id"]]
+    events = values["events"].copy(deep=True)
+    if "session_id" not in events.columns:
+        game_to_session = {}
+        mapping_counts = game_sessions["game_id"].map(str).value_counts()
+        for game_id, session_id in zip(
+            game_sessions["game_id"].tolist(), game_sessions["session_id"].tolist()
+        ):
+            if mapping_counts.get(str(game_id), 0) == 1:
+                game_to_session[str(game_id)] = session_id
+        session_by_series = {}
+        if explicit_sessions is not None:
+            for series_id, session_id in zip(
+                explicit_sessions["series_id"].tolist(),
+                explicit_sessions["session_id"].tolist(),
+            ):
+                session_by_series.setdefault(str(series_id), []).append(session_id)
+        event_sessions = []
+        for game_id, series_id in zip(
+            events["game_id"].tolist(), events["series_id"].tolist()
+        ):
+            session_id = None
+            if pd.notna(game_id):
+                session_id = game_to_session.get(str(game_id))
+            if session_id is None and pd.notna(series_id):
+                matches = session_by_series.get(str(series_id), [])
+                if len(matches) == 1:
+                    session_id = matches[0]
+            event_sessions.append(session_id)
+        events["session_id"] = event_sessions
+    values["events"] = events
+    values["game_rollback_status"] = values.pop("game_rollback_status", None)
+    if values["game_rollback_status"] is None:
+        values["game_rollback_status"] = pd.DataFrame(
+            {
+                "game_id": values["games"]["game_id"].tolist(),
+                "rollback_status": ["clean"] * len(values["games"]),
+            }
+        )
     return prepare_match_inputs(
         **values,
+        sessions=explicit_sessions,
+        game_sessions=game_sessions,
         rolled_back_game_ids=rollback_ids,
         session_policy=policy,
         timestamp_columns=timestamp_columns,
@@ -107,12 +167,39 @@ def test_official_played_index_produces_analytics_compatible_inputs_and_utc_time
     assert metrics["matches_played"].isna().all()
 
 
-def test_rolled_back_events_are_excluded_but_indexed_game_remains_eligible():
-    result = _prepare(rollback_ids=("g-1",))
+def test_rolled_back_events_and_indexed_game_results_are_excluded():
+    teams, games, participants, played_index, events, _ = _inputs()
+    events["session_id"] = ["feed-1", "feed-2", None, None, "feed-1", None]
+    result = prepare_match_inputs(
+        teams=teams,
+        games=games,
+        game_participants=participants,
+        played_game_index=played_index,
+        events=events,
+        sessions=pd.DataFrame(
+            {
+                "session_id": ["feed-1", "feed-2"],
+                "series_id": ["s-1", "s-2"],
+                "session_valid": [True, False],
+            }
+        ),
+        game_sessions=pd.DataFrame(
+            {"game_id": ["g-1", "g-2"], "session_id": ["feed-1", "feed-2"]}
+        ),
+        game_rollback_status=pd.DataFrame(
+            {"game_id": ["g-1", "g-2"], "rollback_status": ["clean", "clean"]}
+        ),
+        rolled_back_game_ids=("g-1",),
+        session_policy="include_all",
+    )
 
-    assert "g-1" in result.games["game_id"].tolist()
+    assert "g-1" not in result.games["game_id"].tolist()
+    excluded_game = result.excluded_games.set_index("game_id").loc["g-1"]
+    assert excluded_game["rollback_status"] == "rolled_back"
+    assert excluded_game["exclusion_reason"] == "rolled_back_game"
     assert "g-1" not in result.game_events["game_id"].tolist()
     assert result.excluded_events.iloc[0]["exclusion_reason"] == "rolled_back_game"
+    assert result.excluded_events.iloc[0]["rollback_status"] == "rolled_back"
 
 
 def test_missing_unknown_and_series_events_are_separated_or_quarantined():
@@ -126,18 +213,74 @@ def test_missing_unknown_and_series_events_are_separated_or_quarantined():
 
 
 def test_duplicate_game_association_is_quarantined():
-    _, games, _, played_index, events, _ = _inputs()
+    teams, games, participants, played_index, _, _ = _inputs()
     duplicated_game = pd.concat([games, games.iloc[[0]]], ignore_index=True)
-    result = _prepare(games=duplicated_game, played_game_index=played_index, events=events)
+    result = prepare_match_inputs(
+        teams=teams,
+        games=duplicated_game,
+        game_participants=participants,
+        played_game_index=played_index,
+        events=pd.DataFrame(
+            {
+                "event_scope": ["game"],
+                "game_id": ["g-1"],
+                "series_id": ["s-1"],
+                "session_id": ["feed-1"],
+            }
+        ),
+        sessions=pd.DataFrame(
+            {
+                "session_id": ["feed-1", "feed-2"],
+                "series_id": ["s-1", "s-2"],
+                "session_valid": [True, False],
+            }
+        ),
+        game_sessions=pd.DataFrame(
+            {"game_id": ["g-1", "g-2"], "session_id": ["feed-1", "feed-2"]}
+        ),
+        game_rollback_status=pd.DataFrame(
+            {"game_id": ["g-1", "g-2"], "rollback_status": ["clean", "clean"]}
+        ),
+        session_policy="include_all",
+        timestamp_columns=(),
+    )
 
     assert "g-1" not in result.game_events["game_id"].tolist()
     assert "ambiguous_game_association" in result.quarantined_events["quarantine_reason"].tolist()
 
 
 def test_duplicate_played_index_ids_are_not_eligible_or_counted_as_unambiguous():
-    _, _, _, played_index, events, _ = _inputs()
+    teams, games, participants, played_index, _, _ = _inputs()
     duplicated_index = pd.concat([played_index, played_index.iloc[[0]]], ignore_index=True)
-    result = _prepare(played_game_index=duplicated_index, events=events)
+    result = prepare_match_inputs(
+        teams=teams,
+        games=games,
+        game_participants=participants,
+        played_game_index=duplicated_index,
+        events=pd.DataFrame(
+            {
+                "event_scope": ["game"],
+                "game_id": ["g-1"],
+                "series_id": ["s-1"],
+                "session_id": ["feed-1"],
+            }
+        ),
+        sessions=pd.DataFrame(
+            {
+                "session_id": ["feed-1", "feed-2"],
+                "series_id": ["s-1", "s-2"],
+                "session_valid": [True, False],
+            }
+        ),
+        game_sessions=pd.DataFrame(
+            {"game_id": ["g-1", "g-2"], "session_id": ["feed-1", "feed-2"]}
+        ),
+        game_rollback_status=pd.DataFrame(
+            {"game_id": ["g-1", "g-2"], "rollback_status": ["clean", "clean"]}
+        ),
+        session_policy="include_all",
+        timestamp_columns=(),
+    )
 
     assert "g-1" not in result.games["game_id"].tolist()
     assert "ambiguous_played_game_id" in result.excluded_games["exclusion_reason"].tolist()
@@ -157,28 +300,84 @@ def test_session_policy_is_explicit_and_preserves_false_and_unknown_flags():
     assert valid_only.game_events["game_id"].tolist() == ["g-1"]
     assert valid_only.excluded_events.iloc[0]["exclusion_reason"] == "session_not_verified_valid"
 
-    missing_series = _prepare(
-        timestamp_columns=(),
-        games=pd.DataFrame({"game_id": ["g-1"], "series_id": ["s-unknown"], "winner_team_id": ["Falcons"]}),
+    missing_series = prepare_match_inputs(
+        teams=pd.DataFrame({"team_id": ["Falcons", "Otters"]}),
+        games=pd.DataFrame(
+            {"game_id": ["g-1"], "series_id": ["s-unknown"], "winner_team_id": ["Falcons"]}
+        ),
+        game_participants=pd.DataFrame(
+            {"game_id": ["g-1", "g-1"], "team_id": ["Falcons", "Otters"]}
+        ),
         played_game_index=pd.DataFrame({"game_id": ["g-1"]}),
-        events=pd.DataFrame({"event_scope": ["game"], "game_id": ["g-1"], "series_id": [None]}),
+        events=pd.DataFrame(
+            {
+                "event_scope": ["game"],
+                "game_id": ["g-1"],
+                "series_id": [None],
+                "session_id": ["feed-unknown"],
+            }
+        ),
+        sessions=pd.DataFrame(columns=["session_id", "series_id", "session_valid"]),
+        game_sessions=pd.DataFrame(
+            {"game_id": ["g-1"], "session_id": ["feed-unknown"]}
+        ),
+        game_rollback_status=pd.DataFrame(
+            {"game_id": ["g-1"], "rollback_status": ["clean"]}
+        ),
+        session_policy="include_all",
+        timestamp_columns=(),
     )
-    assert pd.isna(missing_series.games.loc[0, "session_valid"])
-    assert pd.isna(missing_series.game_events.loc[0, "session_valid"])
+    assert missing_series.games.empty
+    assert missing_series.excluded_games.iloc[0]["exclusion_reason"] == (
+        "unverified_game_session_association"
+    )
+    assert missing_series.quarantined_events.iloc[0]["quarantine_reason"] == (
+        "unverified_game_session_association"
+    )
 
 
 def test_duplicate_session_metadata_is_unknown_not_valid():
-    *_, series = _inputs()
-    duplicated = pd.concat([series, series.iloc[[0]]], ignore_index=True)
-    result = _prepare(series_metadata=duplicated)
+    teams, games, participants, played_index, _, _ = _inputs()
+    result = prepare_match_inputs(
+        teams=teams,
+        games=games,
+        game_participants=participants,
+        played_game_index=played_index,
+        events=pd.DataFrame(columns=["event_scope", "game_id", "series_id", "session_id"]),
+        sessions=pd.DataFrame(
+            {
+                "session_id": ["feed-1", "feed-1", "feed-2"],
+                "series_id": ["s-1", "s-1", "s-2"],
+                "session_valid": [True, False, False],
+            }
+        ),
+        game_sessions=pd.DataFrame(
+            {"game_id": ["g-1", "g-2"], "session_id": ["feed-1", "feed-2"]}
+        ),
+        game_rollback_status=pd.DataFrame(
+            {"game_id": ["g-1", "g-2"], "rollback_status": ["clean", "clean"]}
+        ),
+        session_policy="include_all",
+        timestamp_columns=(),
+    )
 
-    assert pd.isna(result.games.loc[0, "session_valid"])
-    assert result.games.loc[0, "game_id"] == "g-1"
+    assert result.games["game_id"].tolist() == ["g-2"]
+    excluded = result.excluded_games.set_index("game_id").loc["g-1"]
+    assert pd.isna(excluded["session_valid"])
+    assert excluded["exclusion_reason"] == "unverified_game_session_association"
 
 
 def test_invalid_policy_is_rejected():
+    teams, games, participants, played_index, events, _ = _inputs()
     with pytest.raises(ValueError, match="session_policy"):
-        _prepare("guess")
+        prepare_match_inputs(
+            teams=teams,
+            games=games,
+            game_participants=participants,
+            played_game_index=played_index,
+            events=events,
+            session_policy="guess",
+        )
 
 
 def test_unknown_timestamp_column_is_rejected():
@@ -226,45 +425,83 @@ def test_empty_index_returns_empty_utc_aware_event_partitions():
 
 @pytest.mark.parametrize("policy", ["include_all", "valid_only"])
 def test_missing_game_series_mapping_stays_unknown_under_both_policies(policy):
-    result = _prepare(
-        policy=policy,
+    result = prepare_match_inputs(
+        teams=pd.DataFrame({"team_id": ["Falcons", "Otters"]}),
         games=pd.DataFrame(
             {"game_id": ["g-1"], "series_id": [None], "winner_team_id": ["Falcons"]}
         ),
+        game_participants=pd.DataFrame(
+            {"game_id": ["g-1", "g-1"], "team_id": ["Falcons", "Otters"]}
+        ),
         played_game_index=pd.DataFrame({"game_id": ["g-1"]}),
         events=pd.DataFrame(
-            {"event_scope": ["game"], "game_id": ["g-1"], "series_id": ["s-1"]}
+            {
+                "event_scope": ["game"],
+                "game_id": ["g-1"],
+                "series_id": ["s-1"],
+                "session_id": ["feed-1"],
+            }
         ),
-        series_metadata=pd.DataFrame(
-            {"series_id": ["s-1"], "session_valid": [True]}
+        sessions=pd.DataFrame(
+            {"session_id": ["feed-1"], "series_id": ["s-1"], "session_valid": [True]}
         ),
+        game_sessions=pd.DataFrame(columns=["game_id", "session_id"]),
+        game_rollback_status=pd.DataFrame(
+            {"game_id": ["g-1"], "rollback_status": ["clean"]}
+        ),
+        session_policy=policy,
         timestamp_columns=(),
     )
 
-    assert result.games.empty is (policy == "valid_only")
-    game_partition = result.excluded_games if policy == "valid_only" else result.games
-    assert pd.isna(game_partition.iloc[0]["session_valid"])
+    assert result.games.empty
+    assert result.excluded_games.iloc[0]["exclusion_reason"] == (
+        "unverified_game_session_association"
+    )
+    assert pd.isna(result.excluded_games.iloc[0]["session_valid"])
     assert result.game_events.empty
     assert result.quarantined_events.iloc[0]["quarantine_reason"] == (
-        "unverified_game_series_association"
+        "unverified_game_session_association"
     )
     assert pd.isna(result.quarantined_events.iloc[0]["session_valid"])
 
 
 def test_series_events_with_unknown_or_conflicting_game_links_are_quarantined():
+    teams, games, participants, played_index, _, _ = _inputs()
     events = pd.DataFrame(
         {
             "event_scope": ["series", "series", "series"],
             "game_id": ["g-1", "g-unknown", "g-1"],
             "series_id": ["s-2", "s-1", "s-1"],
+            "session_id": ["feed-1", "feed-1", "feed-1"],
         }
     )
-    result = _prepare(events=events, timestamp_columns=())
+    result = prepare_match_inputs(
+        teams=teams,
+        games=games,
+        game_participants=participants,
+        played_game_index=played_index,
+        events=events,
+        sessions=pd.DataFrame(
+            {
+                "session_id": ["feed-1", "feed-2"],
+                "series_id": ["s-1", "s-2"],
+                "session_valid": [True, False],
+            }
+        ),
+        game_sessions=pd.DataFrame(
+            {"game_id": ["g-1", "g-2"], "session_id": ["feed-1", "feed-2"]}
+        ),
+        game_rollback_status=pd.DataFrame(
+            {"game_id": ["g-1", "g-2"], "rollback_status": ["clean", "clean"]}
+        ),
+        session_policy="include_all",
+        timestamp_columns=(),
+    )
 
     assert result.series_events["game_id"].tolist() == ["g-1"]
     reasons = result.quarantined_events["quarantine_reason"].tolist()
     assert reasons == [
-        "conflicting_game_series_association",
+        "conflicting_session_series_association",
         "unknown_or_unplayed_game_association",
     ]
     assert result.quarantined_events["session_valid"].isna().all()
@@ -284,13 +521,32 @@ def test_excluded_games_and_events_keep_false_and_unknown_flags_separate():
             "event_scope": ["game", "game"],
             "game_id": ["g-2", "g-3"],
             "series_id": ["s-2", None],
+            "session_id": ["feed-2", None],
         }
     )
-    result = _prepare(
-        policy="valid_only",
+    result = prepare_match_inputs(
+        teams=pd.DataFrame({"team_id": ["Falcons", "Otters"]}),
         games=games,
+        game_participants=pd.DataFrame(columns=["game_id", "team_id"]),
         played_game_index=played_index,
         events=events,
+        sessions=pd.DataFrame(
+            {
+                "session_id": ["feed-1", "feed-2"],
+                "series_id": ["s-1", "s-2"],
+                "session_valid": [True, False],
+            }
+        ),
+        game_sessions=pd.DataFrame(
+            {"game_id": ["g-1", "g-2"], "session_id": ["feed-1", "feed-2"]}
+        ),
+        game_rollback_status=pd.DataFrame(
+            {
+                "game_id": ["g-1", "g-2", "g-3"],
+                "rollback_status": ["clean", "clean", "clean"],
+            }
+        ),
+        session_policy="valid_only",
         timestamp_columns=(),
     )
 
@@ -300,8 +556,12 @@ def test_excluded_games_and_events_keep_false_and_unknown_flags_separate():
     assert excluded_games.loc["g-2", "exclusion_reason"] == "session_not_verified_valid"
     excluded_events = result.excluded_events.set_index("game_id")
     assert excluded_events.loc["g-2", "session_valid"] == False
-    assert pd.isna(excluded_events.loc["g-3", "session_valid"])
-    assert excluded_events["exclusion_reason"].eq("session_not_verified_valid").all()
+    assert excluded_events.loc["g-2", "exclusion_reason"] == (
+        "session_not_verified_valid"
+    )
+    quarantined = result.quarantined_events.set_index("game_id").loc["g-3"]
+    assert pd.isna(quarantined["session_valid"])
+    assert quarantined["quarantine_reason"] == "unverified_game_session_association"
 
 
 def test_indexed_games_missing_candidates_and_unmatched_participants_are_reported():
@@ -411,7 +671,8 @@ def test_normalized_and_numeric_format_collisions_are_not_used_as_ids():
     assert "series" in series_collision.identifier_issues[
         "identifier_type"
     ].tolist()
-    assert pd.isna(series_collision.games.loc[0, "series_id"])
+    excluded = series_collision.excluded_games.set_index("game_id").loc["g-1"]
+    assert pd.isna(excluded["series_id"])
     assert series_collision.quarantined_events.iloc[0]["quarantine_reason"] == (
         "ambiguous_normalized_series_association"
     )
@@ -463,31 +724,89 @@ def test_duplicate_teams_and_participants_remain_conservative_through_analytics(
 
 
 def test_duplicate_session_metadata_is_unknown_under_valid_only_for_games_and_events():
-    *_, series = _inputs()
-    duplicated = pd.concat([series, series.iloc[[0]]], ignore_index=True)
-    result = _prepare("valid_only", series_metadata=duplicated)
+    teams, games, participants, played_index, _, _ = _inputs()
+    result = prepare_match_inputs(
+        teams=teams,
+        games=games,
+        game_participants=participants,
+        played_game_index=played_index,
+        events=pd.DataFrame(
+            {
+                "event_scope": ["game", "game"],
+                "game_id": ["g-1", "g-2"],
+                "series_id": ["s-1", "s-2"],
+                "session_id": ["feed-1", "feed-2"],
+            }
+        ),
+        sessions=pd.DataFrame(
+            {
+                "session_id": ["feed-1", "feed-1", "feed-2"],
+                "series_id": ["s-1", "s-1", "s-2"],
+                "session_valid": [True, False, False],
+            }
+        ),
+        game_sessions=pd.DataFrame(
+            {"game_id": ["g-1", "g-2"], "session_id": ["feed-1", "feed-2"]}
+        ),
+        game_rollback_status=pd.DataFrame(
+            {"game_id": ["g-1", "g-2"], "rollback_status": ["clean", "clean"]}
+        ),
+        session_policy="valid_only",
+        timestamp_columns=(),
+    )
 
     assert result.games.empty
     excluded_games = result.excluded_games.set_index("game_id")
     assert pd.isna(excluded_games.loc["g-1", "session_valid"])
     assert excluded_games.loc["g-2", "session_valid"] == False
-    assert result.excluded_games["exclusion_reason"].eq(
+    assert excluded_games.loc["g-1", "exclusion_reason"] == (
+        "unverified_game_session_association"
+    )
+    assert excluded_games.loc["g-2", "exclusion_reason"] == (
         "session_not_verified_valid"
-    ).all()
+    )
     assert result.game_events.empty
+    quarantined_events = result.quarantined_events.set_index("game_id")
+    assert quarantined_events.loc["g-1", "quarantine_reason"] == (
+        "unverified_game_session_association"
+    )
     excluded_events = result.excluded_events.set_index("game_id")
-    assert pd.isna(excluded_events.loc["g-1", "session_valid"])
     assert excluded_events.loc["g-2", "session_valid"] == False
-    assert result.excluded_events["exclusion_reason"].eq(
+    assert excluded_events.loc["g-2", "exclusion_reason"] == (
         "session_not_verified_valid"
-    ).all()
+    )
 
 
 def test_rollback_exclusion_takes_precedence_over_association_quarantine():
+    teams, games, participants, played_index, _, _ = _inputs()
     events = pd.DataFrame(
-        {"event_scope": ["game"], "game_id": ["g-1"], "series_id": ["s-2"]}
+        {
+            "event_scope": ["game"],
+            "game_id": ["g-1"],
+            "series_id": ["s-2"],
+            "session_id": ["feed-1"],
+        }
     )
-    result = _prepare(events=events, rollback_ids=("g-1",), timestamp_columns=())
+    result = prepare_match_inputs(
+        teams=teams,
+        games=games,
+        game_participants=participants,
+        played_game_index=played_index,
+        events=events,
+        sessions=pd.DataFrame(
+            {"session_id": ["feed-1", "feed-2"], "series_id": ["s-1", "s-2"],
+             "session_valid": [True, False]}
+        ),
+        game_sessions=pd.DataFrame(
+            {"game_id": ["g-1", "g-2"], "session_id": ["feed-1", "feed-2"]}
+        ),
+        game_rollback_status=pd.DataFrame(
+            {"game_id": ["g-1", "g-2"], "rollback_status": ["clean", "clean"]}
+        ),
+        rolled_back_game_ids=("g-1",),
+        session_policy="include_all",
+        timestamp_columns=(),
+    )
 
     assert result.excluded_events.iloc[0]["exclusion_reason"] == "rolled_back_game"
     assert result.quarantined_events.empty
@@ -569,11 +888,27 @@ def test_unverified_games_never_receive_verified_session_flags():
             "winner_team_id": ["Falcons", "Otters", "Falcons"],
         }
     )
-    prepared = _prepare(
+    prepared = prepare_match_inputs(
+        teams=pd.DataFrame({"team_id": ["Falcons", "Otters"]}),
         games=games,
+        game_participants=pd.DataFrame(columns=["game_id", "team_id"]),
         played_game_index=pd.DataFrame({"game_id": ["g-duplicate"]}),
-        events=pd.DataFrame(columns=["event_scope", "game_id", "series_id"]),
-        series_metadata=pd.DataFrame({"series_id": ["s-1"], "session_valid": [True]}),
+        events=pd.DataFrame(
+            columns=["event_scope", "game_id", "series_id", "session_id"]
+        ),
+        sessions=pd.DataFrame(
+            {"session_id": ["feed-1"], "series_id": ["s-1"], "session_valid": [True]}
+        ),
+        game_sessions=pd.DataFrame(
+            {"game_id": ["g-duplicate"], "session_id": ["feed-1"]}
+        ),
+        game_rollback_status=pd.DataFrame(
+            {
+                "game_id": ["g-duplicate", "g-unindexed"],
+                "rollback_status": ["clean", "clean"],
+            }
+        ),
+        session_policy="include_all",
         timestamp_columns=(),
     )
 
@@ -777,11 +1112,22 @@ def test_duplicate_played_index_ids_never_receive_verified_session_validity():
     games = pd.DataFrame(
         {"game_id": ["g-1"], "series_id": ["s-1"], "winner_team_id": ["Falcons"]}
     )
-    prepared = _prepare(
+    prepared = prepare_match_inputs(
+        teams=pd.DataFrame({"team_id": ["Falcons", "Otters"]}),
         games=games,
+        game_participants=pd.DataFrame(columns=["game_id", "team_id"]),
         played_game_index=pd.DataFrame({"game_id": ["g-1", "g-1"]}),
-        events=pd.DataFrame(columns=["event_scope", "game_id", "series_id"]),
-        series_metadata=pd.DataFrame({"series_id": ["s-1"], "session_valid": [True]}),
+        events=pd.DataFrame(
+            columns=["event_scope", "game_id", "series_id", "session_id"]
+        ),
+        sessions=pd.DataFrame(
+            {"session_id": ["feed-1"], "series_id": ["s-1"], "session_valid": [True]}
+        ),
+        game_sessions=pd.DataFrame({"game_id": ["g-1"], "session_id": ["feed-1"]}),
+        game_rollback_status=pd.DataFrame(
+            {"game_id": ["g-1"], "rollback_status": ["clean"]}
+        ),
+        session_policy="include_all",
         timestamp_columns=(),
     )
 
@@ -790,3 +1136,404 @@ def test_duplicate_played_index_ids_never_receive_verified_session_validity():
         "ambiguous_played_game_id"
     ]
     assert prepared.excluded_games["session_valid"].isna().all()
+
+
+def test_same_series_sessions_keep_independent_flags_and_restarted_sequences():
+    games = pd.DataFrame(
+        {
+            "game_id": ["g-early", "g-late"],
+            "series_id": ["s-1", "s-1"],
+            "winner_team_id": ["A", "B"],
+        }
+    )
+    events = pd.DataFrame(
+        {
+            "event_scope": ["game", "game"],
+            "game_id": ["g-early", "g-late"],
+            "series_id": ["s-1", "s-1"],
+            "session_id": ["feed-early", "feed-late"],
+            "sequence": [1, 1],
+            "occurred_at": ["2026-03-01T10:00:00-05:00", "2026-03-01T16:00:00Z"],
+        }
+    )
+    prepared = prepare_match_inputs(
+        teams=pd.DataFrame({"team_id": ["A", "B"]}),
+        games=games,
+        game_participants=pd.DataFrame(
+            {
+                "game_id": ["g-early", "g-early", "g-late", "g-late"],
+                "team_id": ["A", "B", "A", "B"],
+            }
+        ),
+        played_game_index=pd.DataFrame({"game_id": games["game_id"]}),
+        sessions=pd.DataFrame(
+            {
+                "session_id": ["feed-early", "feed-late"],
+                "series_id": ["s-1", "s-1"],
+                "session_valid": [True, False],
+            }
+        ),
+        game_sessions=pd.DataFrame(
+            {
+                "game_id": ["g-early", "g-late"],
+                "session_id": ["feed-early", "feed-late"],
+            }
+        ),
+        game_rollback_status=pd.DataFrame(
+            {"game_id": ["g-early", "g-late"], "rollback_status": ["clean", "clean"]}
+        ),
+        session_policy="include_all",
+        events=events,
+        timestamp_columns=("occurred_at",),
+    )
+
+    assert prepared.games["session_valid"].tolist() == [True, False]
+    assert prepared.game_events["session_id"].tolist() == ["feed-early", "feed-late"]
+    assert prepared.game_events["sequence"].tolist() == [1, 1]
+    assert prepared.game_events["session_valid"].tolist() == [True, False]
+    assert str(prepared.game_events["occurred_at"].dtype.tz) == "UTC"
+    assert prepared.game_events["occurred_at"].tolist() == [
+        pd.Timestamp("2026-03-01T15:00:00Z"),
+        pd.Timestamp("2026-03-01T16:00:00Z"),
+    ]
+
+
+def test_empty_later_session_does_not_replace_earlier_game_inputs():
+    game = pd.DataFrame(
+        {"game_id": ["g-early"], "series_id": ["s-1"], "winner_team_id": ["A"]}
+    )
+    prepared = prepare_match_inputs(
+        teams=pd.DataFrame({"team_id": ["A", "B"]}),
+        games=game,
+        game_participants=pd.DataFrame(
+            {"game_id": ["g-early", "g-early"], "team_id": ["A", "B"]}
+        ),
+        played_game_index=pd.DataFrame({"game_id": ["g-early"]}),
+        sessions=pd.DataFrame(
+            {
+                "session_id": ["feed-early", "feed-empty-later"],
+                "series_id": ["s-1", "s-1"],
+                "session_valid": [True, False],
+            }
+        ),
+        game_sessions=pd.DataFrame(
+            {"game_id": ["g-early"], "session_id": ["feed-early"]}
+        ),
+        game_rollback_status=pd.DataFrame(
+            {"game_id": ["g-early"], "rollback_status": ["clean"]}
+        ),
+        events=pd.DataFrame(
+            {
+                "event_scope": ["game"],
+                "game_id": ["g-early"],
+                "series_id": ["s-1"],
+                "session_id": ["feed-early"],
+            }
+        ),
+        session_policy="include_all",
+        timestamp_columns=(),
+    )
+
+    assert prepared.games["game_id"].tolist() == ["g-early"]
+    assert prepared.game_events["game_id"].tolist() == ["g-early"]
+    assert prepared.games["session_valid"].tolist() == [True]
+    assert prepared.sessions["session_id"].tolist() == [
+        "feed-early",
+        "feed-empty-later",
+    ]
+
+
+def test_rollback_status_conflicting_with_played_index_excludes_game_and_events():
+    game = pd.DataFrame(
+        {"game_id": ["g-rollback", "g-clean"], "series_id": ["s-1", "s-1"],
+         "winner_team_id": ["A", "B"]}
+    )
+    prepared = prepare_match_inputs(
+        teams=pd.DataFrame({"team_id": ["A", "B"]}),
+        games=game,
+        game_participants=pd.DataFrame(
+            {
+                "game_id": ["g-rollback", "g-rollback", "g-clean", "g-clean"],
+                "team_id": ["A", "B", "A", "B"],
+            }
+        ),
+        played_game_index=pd.DataFrame({"game_id": game["game_id"]}),
+        sessions=pd.DataFrame(
+            {"session_id": ["feed-1"], "series_id": ["s-1"], "session_valid": [True]}
+        ),
+        game_sessions=pd.DataFrame(
+            {"game_id": game["game_id"], "session_id": ["feed-1", "feed-1"]}
+        ),
+        game_rollback_status=pd.DataFrame(
+            {
+                "game_id": ["g-rollback", "g-clean"],
+                "rollback_status": ["rolled_back", "clean"],
+            }
+        ),
+        events=pd.DataFrame(
+            {
+                "event_scope": ["game", "game"],
+                "game_id": ["g-rollback", "g-clean"],
+                "series_id": ["s-1", "s-1"],
+                "session_id": ["feed-1", "feed-1"],
+            }
+        ),
+        session_policy="include_all",
+        timestamp_columns=(),
+    )
+
+    assert prepared.games["game_id"].tolist() == ["g-clean"]
+    assert prepared.excluded_games.set_index("game_id").loc[
+        "g-rollback", "rollback_status"
+    ] == "rolled_back"
+    assert prepared.game_events["game_id"].tolist() == ["g-clean"]
+    assert prepared.excluded_events["rollback_status"].tolist() == ["rolled_back"]
+
+
+def test_explicit_rollback_id_overrides_clean_status_for_indexed_game_and_events():
+    games = pd.DataFrame(
+        {
+            "game_id": ["g-explicit-rollback", "g-clean"],
+            "series_id": ["s-1", "s-1"],
+            "winner_team_id": ["A", "B"],
+        }
+    )
+    result = prepare_match_inputs(
+        teams=pd.DataFrame({"team_id": ["A", "B"]}),
+        games=games,
+        game_participants=pd.DataFrame(
+            {
+                "game_id": [
+                    "g-explicit-rollback", "g-explicit-rollback", "g-clean", "g-clean"
+                ],
+                "team_id": ["A", "B", "A", "B"],
+            }
+        ),
+        played_game_index=pd.DataFrame({"game_id": games["game_id"]}),
+        events=pd.DataFrame(
+            {
+                "event_scope": ["game", "game"],
+                "game_id": ["g-explicit-rollback", "g-clean"],
+                "series_id": ["s-1", "s-1"],
+                "session_id": ["feed-1", "feed-1"],
+            }
+        ),
+        sessions=pd.DataFrame(
+            {"session_id": ["feed-1"], "series_id": ["s-1"], "session_valid": [True]}
+        ),
+        game_sessions=pd.DataFrame(
+            {
+                "game_id": games["game_id"],
+                "session_id": ["feed-1", "feed-1"],
+            }
+        ),
+        game_rollback_status=pd.DataFrame(
+            {
+                "game_id": games["game_id"],
+                "rollback_status": ["clean", "clean"],
+            }
+        ),
+        rolled_back_game_ids=("g-explicit-rollback",),
+        session_policy="include_all",
+        timestamp_columns=(),
+    )
+
+    assert result.games["game_id"].tolist() == ["g-clean"]
+    excluded_game = result.excluded_games.iloc[0]
+    assert excluded_game["game_id"] == "g-explicit-rollback"
+    assert excluded_game["rollback_status"] == "rolled_back"
+    assert excluded_game["exclusion_reason"] == "rolled_back_game"
+    assert result.game_events["game_id"].tolist() == ["g-clean"]
+    excluded_event = result.excluded_events.iloc[0]
+    assert excluded_event["game_id"] == "g-explicit-rollback"
+    assert excluded_event["rollback_status"] == "rolled_back"
+    assert excluded_event["exclusion_reason"] == "rolled_back_game"
+    assert result.quarantined_events.empty
+
+
+def test_unknown_rollback_and_missing_winner_never_become_game_results():
+    games = pd.DataFrame(
+        {
+            "game_id": ["g-no-winner", "g-unknown-rollback"],
+            "series_id": ["s-1", "s-1"],
+            "winner_team_id": [None, "B"],
+        }
+    )
+    prepared = prepare_match_inputs(
+        teams=pd.DataFrame({"team_id": ["A", "B"]}),
+        games=games,
+        game_participants=pd.DataFrame(
+            {
+                "game_id": ["g-no-winner", "g-no-winner", "g-unknown-rollback", "g-unknown-rollback"],
+                "team_id": ["A", "B", "A", "B"],
+            }
+        ),
+        played_game_index=pd.DataFrame({"game_id": games["game_id"]}),
+        sessions=pd.DataFrame(
+            {"session_id": ["feed-1"], "series_id": ["s-1"], "session_valid": [True]}
+        ),
+        game_sessions=pd.DataFrame(
+            {"game_id": games["game_id"], "session_id": ["feed-1", "feed-1"]}
+        ),
+        game_rollback_status=pd.DataFrame(
+            {
+                "game_id": games["game_id"],
+                "rollback_status": ["clean", "unknown"],
+            }
+        ),
+        events=pd.DataFrame(
+            {
+                "event_scope": ["game"],
+                "game_id": ["g-unknown-rollback"],
+                "series_id": ["s-1"],
+                "session_id": ["feed-1"],
+            }
+        ),
+        session_policy="include_all",
+        timestamp_columns=(),
+    )
+
+    assert prepared.games["game_id"].tolist() == ["g-no-winner"]
+    excluded = prepared.excluded_games.set_index("game_id").loc["g-unknown-rollback"]
+    assert excluded["rollback_status"] == "unknown"
+    assert excluded["exclusion_reason"] == "rollback_status_unknown"
+    assert prepared.excluded_events["rollback_status"].tolist() == ["unknown"]
+    assert prepared.excluded_events["exclusion_reason"].tolist() == [
+        "rollback_status_unknown"
+    ]
+    metrics = calculate_team_match_results(
+        prepared.teams, prepared.games, prepared.game_participants
+    )
+    assert metrics["games_played"].sum() == 0
+    assert metrics["game_wins"].sum() == 0
+
+
+def test_ambiguous_game_and_session_associations_are_exposed_and_quarantined():
+    games = pd.DataFrame(
+        {"game_id": ["g-ambiguous", "g-duplicate-session"], "series_id": ["s-1", "s-1"],
+         "winner_team_id": ["A", "B"]}
+    )
+    sessions = pd.DataFrame(
+        {
+            "session_id": ["feed-a", "feed-b", "feed-b"],
+            "series_id": ["s-1", "s-1", "s-1"],
+            "session_valid": [True, True, False],
+        }
+    )
+    prepared = prepare_match_inputs(
+        teams=pd.DataFrame({"team_id": ["A", "B"]}),
+        games=games,
+        game_participants=pd.DataFrame(
+            {
+                "game_id": ["g-ambiguous", "g-ambiguous", "g-duplicate-session", "g-duplicate-session"],
+                "team_id": ["A", "B", "A", "B"],
+            }
+        ),
+        played_game_index=pd.DataFrame({"game_id": games["game_id"]}),
+        sessions=sessions,
+        game_sessions=pd.DataFrame(
+            {
+                "game_id": ["g-ambiguous", "g-ambiguous", "g-duplicate-session"],
+                "session_id": ["feed-a", "feed-b", "feed-b"],
+            }
+        ),
+        events=pd.DataFrame(
+            {
+                "event_scope": ["game", "game", "series"],
+                "game_id": ["g-ambiguous", "g-duplicate-session", None],
+                "series_id": ["s-1", "s-1", "s-1"],
+                "session_id": ["feed-a", "feed-b", "unknown-feed"],
+            }
+        ),
+        game_rollback_status=pd.DataFrame(
+            {
+                "game_id": games["game_id"],
+                "rollback_status": ["clean", "clean"],
+            }
+        ),
+        session_policy="include_all",
+        timestamp_columns=(),
+    )
+
+    assert prepared.games.empty
+    assert set(prepared.unresolved_associations["association_reason"]) >= {
+        "ambiguous_game_session_association",
+        "ambiguous_session_metadata",
+    }
+    assert prepared.quarantined_events["quarantine_reason"].tolist() == [
+        "unverified_game_session_association",
+        "unverified_game_session_association",
+        "unknown_or_ambiguous_session_association",
+    ]
+    assert prepared.quarantined_events["rollback_status"].tolist() == [
+        "clean",
+        "clean",
+        "not_applicable",
+    ]
+
+
+def test_missing_rollback_status_is_unknown_and_cannot_count_as_clean():
+    games = pd.DataFrame(
+        {"game_id": ["g-1"], "series_id": ["s-1"], "winner_team_id": ["A"]}
+    )
+    prepared = prepare_match_inputs(
+        teams=pd.DataFrame({"team_id": ["A", "B"]}),
+        games=games,
+        game_participants=pd.DataFrame(
+            {"game_id": ["g-1", "g-1"], "team_id": ["A", "B"]}
+        ),
+        played_game_index=pd.DataFrame({"game_id": ["g-1"]}),
+        events=pd.DataFrame(
+            columns=["event_scope", "game_id", "series_id", "session_id"]
+        ),
+        sessions=pd.DataFrame(
+            {"session_id": ["feed-1"], "series_id": ["s-1"], "session_valid": [True]}
+        ),
+        game_sessions=pd.DataFrame(
+            {"game_id": ["g-1"], "session_id": ["feed-1"]}
+        ),
+        session_policy="include_all",
+        timestamp_columns=(),
+    )
+
+    assert prepared.games.empty
+    excluded = prepared.excluded_games.iloc[0]
+    assert excluded["rollback_status"] == "unknown"
+    assert excluded["exclusion_reason"] == "rollback_status_unknown"
+
+
+def test_legacy_series_metadata_cannot_establish_session_identity():
+    games = pd.DataFrame(
+        {"game_id": ["g-1"], "series_id": ["s-1"], "winner_team_id": ["A"]}
+    )
+    prepared = prepare_match_inputs(
+        teams=pd.DataFrame({"team_id": ["A", "B"]}),
+        games=games,
+        game_participants=pd.DataFrame(
+            {"game_id": ["g-1", "g-1"], "team_id": ["A", "B"]}
+        ),
+        played_game_index=pd.DataFrame({"game_id": ["g-1"]}),
+        events=pd.DataFrame(
+            columns=["event_scope", "game_id", "series_id", "session_id"]
+        ),
+        series_metadata=pd.DataFrame(
+            {"series_id": ["s-1"], "session_valid": [True]}
+        ),
+        game_sessions=pd.DataFrame(
+            {"game_id": ["g-1"], "session_id": ["feed-1"]}
+        ),
+        game_rollback_status=pd.DataFrame(
+            {"game_id": ["g-1"], "rollback_status": ["clean"]}
+        ),
+        session_policy="include_all",
+        timestamp_columns=(),
+    )
+
+    assert prepared.games.empty
+    assert pd.isna(prepared.excluded_games.iloc[0]["session_valid"])
+    assert prepared.excluded_games.iloc[0]["exclusion_reason"] == (
+        "unverified_game_session_association"
+    )
+    assert "unknown_session_id" in prepared.unresolved_associations[
+        "association_reason"
+    ].tolist()
